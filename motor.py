@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +29,23 @@ AUDIO_DIR = OUT_DIR / "audios"
 # el dueño acepta a cambio de precisión. El turbo queda por env si hace falta.
 MODELO = os.environ.get("DICTADO_MODELO", "large-v3")
 IDIOMA = os.environ.get("DICTADO_IDIOMA", "es")
+
+# 🛡️ [2026-12-09] GPU AMD POR VULKAN (whisper.cpp), OPCIONAL Y REVERSIBLE.
+#
+# Por qué: esta máquina tiene una RX 6700 XT y CTranslate2 —lo que hay debajo de
+# faster-whisper— solo trae backend CUDA y CPU, así que nunca va a ver esta GPU.
+# `whisper.cpp` compilado con Vulkan sí la usa: medido el 2026-12-09 sobre un
+# audio de 12,8 s, 1,03 s por HTTP contra 3,3 s del motor local cpu/int8 (y
+# 0,77 s con `small`, que es el modelo que había antes).
+#
+# `DICTADO_BACKEND=http` manda el audio a un `whisper-server` de whisper.cpp
+# (unidad `whisper-vulkan`, puerto 8098). Sin esa variable todo queda igual que
+# siempre: el motor local es el respaldo y volver es sacarla y reiniciar.
+BACKEND = os.environ.get("DICTADO_BACKEND", "local").strip().lower()
+HTTP_URL = os.environ.get("DICTADO_HTTP_URL", "http://127.0.0.1:8098").rstrip("/")
+HTTP_TIMEOUT = float(os.environ.get("DICTADO_HTTP_TIMEOUT", "120"))
+# Solo informativo: lo que se muestra en `/api/salud` y en `ultimo.json`.
+MODELO_HTTP = os.environ.get("DICTADO_HTTP_MODELO", "large-v3-turbo (vulkan)")
 
 # 🛡️ [2026-11-19] DESCARGUE POR INACTIVIDAD: LA GPU ES DE 8 GB Y ES COMPARTIDA.
 #
@@ -143,6 +161,27 @@ def es_orden(texto: str) -> bool:
     return partes[-1].strip(" .,;:!¡?¿\n\t").lower() in ORDENES
 
 
+def _multipart(campo: str, nombre: str, contenido: bytes, campos: dict) -> tuple[bytes, str]:
+    """Arma un multipart/form-data a mano: el venv no tiene `requests`."""
+    frontera = f"----dictado{os.getpid()}{time.time_ns()}"
+    partes: list[bytes] = []
+    for clave, valor in campos.items():
+        partes.append(
+            f'--{frontera}\r\nContent-Disposition: form-data; name="{clave}"\r\n\r\n'
+            f"{valor}\r\n".encode("utf-8")
+        )
+    partes.append(
+        (
+            f'--{frontera}\r\nContent-Disposition: form-data; name="{campo}"; '
+            f'filename="{nombre}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+        ).encode("utf-8")
+        + contenido
+        + b"\r\n"
+    )
+    partes.append(f"--{frontera}--\r\n".encode("utf-8"))
+    return b"".join(partes), f"multipart/form-data; boundary={frontera}"
+
+
 class Motor:
     def __init__(self) -> None:
         self.modelo = None
@@ -151,7 +190,7 @@ class Motor:
             "cargando": True,
             "error": None,
             "dispositivo": None,
-            "modelo": MODELO,
+            "modelo": MODELO_HTTP if BACKEND == "http" else MODELO,
             "descargado": False,
         }
         self._ultimo_uso = time.time()
@@ -181,6 +220,13 @@ class Motor:
             self._listo.set()
 
     def _cargar(self) -> None:
+        if BACKEND == "http":
+            self._comprobar_http()
+            return
+        self._cargar_local()
+
+    def _cargar_local(self) -> None:
+        """Carga faster-whisper: CUDA si la hubiera, si no CPU. Es el respaldo."""
         from faster_whisper import WhisperModel
 
         for dispositivo, compute in (("cuda", "float16"), ("cuda", "int8_float16"), ("cpu", "int8")):
@@ -188,7 +234,10 @@ class Motor:
                 t0 = time.time()
                 self.modelo = WhisperModel(MODELO, device=dispositivo, compute_type=compute)
                 # Primer pase de prueba: la primera inferencia compila kernels.
-                self._transcribir_crudo(str(AUDIO_DIR / "vacio.wav"), IDIOMA)
+                # 🛡️ Se llama al camino LOCAL a propósito: `_transcribir_crudo`
+                # en modo http volvería a pedir el servidor y a caer acá en un
+                # bucle (medido el 2026-12-09: colgó 180 s).
+                self._transcribir_local(str(AUDIO_DIR / "vacio.wav"), IDIOMA)
                 self.estado.update(
                     cargando=False,
                     error=None,
@@ -205,6 +254,27 @@ class Motor:
                 self.estado.update(cargando=False, error=f"{dispositivo}/{compute}: {exc}")
                 print(f"[motor] fallo {dispositivo}/{compute}: {exc}", flush=True)
         print(f"[motor] SIN MODELO: {self.estado['error']}", flush=True)
+
+    def _comprobar_http(self) -> None:
+        """El backend HTTP no carga nada acá: solo confirma que el server vive."""
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(f"{HTTP_URL}/health", timeout=5) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"health {resp.status}")
+        except Exception as exc:  # noqa: BLE001
+            self.estado.update(cargando=False, error=f"http {HTTP_URL}: {exc}")
+            print(f"[motor] whisper-server no responde en {HTTP_URL}: {exc}", flush=True)
+            return
+        self.estado.update(
+            cargando=False,
+            error=None,
+            dispositivo=f"vulkan/http {HTTP_URL}",
+            carga_s=f"{time.time() - t0:.1f}",
+            descargado=False,
+        )
+        self._ultimo_uso = time.time()
+        print(f"[motor] {MODELO_HTTP} listo por HTTP en {HTTP_URL}", flush=True)
 
     def cargar_en_hilo(self) -> threading.Thread:
         hilo = threading.Thread(target=self.cargar, daemon=True)
@@ -243,6 +313,13 @@ class Motor:
 
     def asegurar(self) -> None:
         """Si el vigilante soltó el modelo, lo vuelve a cargar (1,7 s medidos)."""
+        if BACKEND == "http":
+            # El modelo vive en el whisper-server, no en este proceso.
+            if self.estado.get("cargando"):
+                self._comprobar_http()
+                self._listo.set()
+            self.tocar()
+            return
         if self.modelo is not None:
             self.tocar()
             return
@@ -322,6 +399,22 @@ class Motor:
 
     def _transcribir_crudo(self, ruta: str, idioma: str, beam: int = 5,
                            con_prompt: bool = True):
+        if BACKEND == "http":
+            try:
+                return self._transcribir_http(ruta, idioma, beam, con_prompt)
+            except RuntimeError as exc:
+                # 🛡️ El dictado no se queda muerto si el servicio de Vulkan se
+                # cayó: se cae al motor local y se avisa en el log.
+                print(f"[motor] backend http falló ({exc}); cargo el motor local", flush=True)
+                self.estado.update(dispositivo="respaldo local", error=str(exc))
+                self._cargar_local()
+                if self.modelo is None:
+                    raise
+        return self._transcribir_local(ruta, idioma, beam, con_prompt)
+
+    def _transcribir_local(self, ruta: str, idioma: str, beam: int = 5,
+                           con_prompt: bool = True):
+        """Camino de siempre: faster-whisper con VAD silero y hotwords."""
         muestras = self._muestras(Path(ruta))
         segmentos, info = self.modelo.transcribe(
             muestras if muestras is not None else ruta,
@@ -340,6 +433,47 @@ class Motor:
             hotwords=(HOTWORDS or None) if con_prompt else None,
         )
         return "".join(s.text for s in segmentos).strip(), info
+
+    def _transcribir_http(self, ruta: str, idioma: str, beam: int, con_prompt: bool):
+        """Manda el WAV al whisper-server (Vulkan) y devuelve (texto, info)."""
+        from types import SimpleNamespace
+
+        # 🛡️ SIEMPRE se reconvierte a 16 kHz mono: el server de whisper.cpp exige
+        # ese formato y no recibe cualquier WAV. Cuesta ~40 ms y evita un error
+        # raro cuando el teléfono manda su propio WAV.
+        destino = AUDIO_DIR / f"{os.getpid()}-{time.time_ns()}-16k.wav"
+        try:
+            self.a_wav(Path(ruta), destino)
+            campos = {
+                "language": "auto" if idioma == "auto" else idioma,
+                "response_format": "verbose_json",
+                "beam_size": str(beam),
+                "temperature": "0",
+                # El VAD de whisper.cpp hace el papel del silero de
+                # faster-whisper, con los mismos cortes del motor local.
+                "vad": "true",
+                "vad_min_silence_duration_ms": "2000",
+                "vad_speech_pad_ms": "400",
+            }
+            if con_prompt:
+                campos["prompt"] = PROMPT
+            cuerpo, tipo = _multipart("file", destino.name, destino.read_bytes(), campos)
+            pedido = urllib.request.Request(
+                f"{HTTP_URL}/inference", data=cuerpo, headers={"Content-Type": tipo}
+            )
+            try:
+                with urllib.request.urlopen(pedido, timeout=HTTP_TIMEOUT) as resp:
+                    datos = json.loads(resp.read().decode("utf-8", "replace"))
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"whisper-server: {exc}") from exc
+        finally:
+            destino.unlink(missing_ok=True)
+        texto = (datos.get("text") or "").strip()
+        info = SimpleNamespace(
+            duration=float(datos.get("duration") or 0) or None,
+            language=datos.get("language") or idioma,
+        )
+        return texto, info
 
     def texto_rapido(self, origen: Path, idioma: str = IDIOMA) -> str:
         """Transcribe y nada más: sin historial, sin notificación y sin pegar.
@@ -360,7 +494,11 @@ class Motor:
         return texto
 
     def transcribir(self, origen: Path, idioma: str = IDIOMA, origen_etiqueta: str = "telefono",
-                    notificar: bool = True, principal: bool = True) -> dict:
+        # 🛡️ [2026-12-05] El dictado que manda el dueño desde el teléfono NO
+        # suena en la PC: la notificación "Dictado recibido" llegaba justo
+        # cuando acababa de dictar, así que era ruido puro. Quien la quiera,
+        # la pide con `notificar=true`.
+                    notificar: bool = False, principal: bool = True) -> dict:
         # Si el vigilante lo soltó por inactividad, esto lo recarga solo.
         self.asegurar()
 
@@ -392,7 +530,7 @@ class Motor:
             "texto": texto,
             "duracion": round(duracion, 2),
             "segundos": round(segundos, 2),
-            "modelo": MODELO,
+            "modelo": MODELO_HTTP if BACKEND == "http" else MODELO,
             "idioma": getattr(info, "language", idioma),
             "hay_voz": hay_voz,
         }
