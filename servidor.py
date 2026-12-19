@@ -31,7 +31,9 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 from escaner import (
+    DESTINOS,
     copiar_al_portapapeles,
+    destinos as destinos_escaneo,
     guardar as guardar_escaneo,
     notificar as notificar_escaneo,
     pegar_en_pc,
@@ -124,11 +126,18 @@ async def parcial(audio: UploadFile = File(...), idioma: str = Form(IDIOMA)) -> 
     return {"texto": texto, "orden": es_orden(texto)}
 
 
+@app.get("/api/destinos")
+def destinos() -> dict:
+    """Carpetas locales que la app muestra antes de escanear."""
+    return {"items": destinos_escaneo()}
+
+
 @app.post("/api/escanear")
 async def escanear(
     pdf: UploadFile = File(...),
     pegar: bool = Form(True),
     origen: str = Form("movil"),
+    destino: str = Form("escaneos"),
 ) -> JSONResponse:
     """Guarda el archivo que manda el teléfono, lo copia y lo pega en la PC.
 
@@ -138,24 +147,40 @@ async def escanear(
     también recibe imágenes: se guardan en `~/Escaneos` **en JPEG** (el PDF que
     llega se rasteriza con poppler, ver `escaner.py`), quedan en el portapapeles
     como archivo y se pegan con Ctrl+V en la ventana enfocada.
+
+    🛡️ [2026-12-16] Con `destino=facturas` (o `gastos`) el PDF se guarda tal
+    cual en la carpeta local de `~/Scans and Captures` y NO se toca el
+    portapapeles ni la ventana enfocada: es archivar, no pegar.
     """
+    clave = (destino or "escaneos").strip().lower()
+    if clave not in DESTINOS:
+        raise HTTPException(400, f"destino desconocido: {destino}")
     try:
-        destino = guardar_escaneo(pdf.file, origen=origen)
+        archivo = guardar_escaneo(pdf.file, origen=origen, destino=clave)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    copiado = copiar_al_portapapeles(destino)
-    pegado = bool(copiado and pegar and pegar_en_pc())
-    notificar_escaneo(destino, pegado)
+    info = DESTINOS[clave]
+    pegar_aqui = bool(info["pegar"])
+    copiado = False
+    pegado = False
+    if pegar_aqui:
+        copiado = copiar_al_portapapeles(archivo)
+        pegado = bool(copiado and pegar and pegar_en_pc())
+        notificar_escaneo(archivo, pegado)
+    else:
+        notificar_escaneo(archivo, False, f"guardado en {info['nombre']}")
     return JSONResponse(
         {
             "ok": True,
-            "archivo": str(destino),
-            "nombre": destino.name,
-            "carpeta": str(destino.parent),
-            "bytes": destino.stat().st_size,
+            "archivo": str(archivo),
+            "nombre": archivo.name,
+            "carpeta": str(archivo.parent),
+            "bytes": archivo.stat().st_size,
             "copiado": copiado,
             "pegado": pegado,
+            "destino": clave,
+            "destino_nombre": info["nombre"],
         }
     )
 

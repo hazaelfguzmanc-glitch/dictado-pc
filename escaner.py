@@ -35,6 +35,62 @@ ESCANEO_DIR = Path(
 HISTORIAL = ESCANEO_DIR / "historial.txt"
 ULTIMO = ESCANEO_DIR / "ultimo.json"
 
+# 🛡️ [2026-12-16] DESTINOS ELEGIBLES DESDE LA APP: el teléfono manda el `id`,
+# nunca una ruta (ver `_destino`). `Facturas` y `Gastos` son las carpetas
+# locales de `~/Scans and Captures`: el escaneo cae primero en el disco de la
+# PC y el sync con Drive lo sube después; si Drive falla, no se pierde.
+DESTINOS = {
+    "escaneos": {
+        "nombre": "Escaneos (PC)",
+        "carpeta": None,  # ESCANEO_DIR
+        "pegar": True,
+    },
+    "facturas": {
+        "nombre": "Facturas (local)",
+        "carpeta": Path(
+            os.environ.get(
+                "DICTADO_FACTURAS",
+                str(Path.home() / "Scans and Captures" / "Facturas"),
+            )
+        ),
+        "pegar": False,
+    },
+    "gastos": {
+        "nombre": "Gastos (local)",
+        "carpeta": Path(
+            os.environ.get(
+                "DICTADO_GASTOS",
+                str(Path.home() / "Scans and Captures" / "Gastos"),
+            )
+        ),
+        "pegar": False,
+    },
+}
+
+
+def _destino(destino: str | None) -> tuple[str, Path, dict]:
+    clave = (destino or "escaneos").strip().lower()
+    info = DESTINOS.get(clave)
+    if info is None:
+        raise ValueError(f"destino desconocido: {destino}")
+    return clave, info["carpeta"] or ESCANEO_DIR, info
+
+
+def destinos() -> list[dict]:
+    """Las carpetas que la app puede elegir antes de escanear."""
+    salida = []
+    for clave, info in DESTINOS.items():
+        carpeta = info["carpeta"] or ESCANEO_DIR
+        salida.append(
+            {
+                "id": clave,
+                "nombre": info["nombre"],
+                "carpeta": str(carpeta),
+                "existe": carpeta.is_dir(),
+            }
+        )
+    return salida
+
 # INPUT EVENT CODES de Linux para KEY_LEFTCTRL y KEY_V.
 CTRL = "29:1"
 V = "47:1"
@@ -53,28 +109,35 @@ def _env_grafico() -> dict:
     return env
 
 
-def guardar(flujo: BinaryIO, origen: str = "movil") -> Path:
+def guardar(
+    flujo: BinaryIO, origen: str = "movil", destino: str = "escaneos"
+) -> Path:
     """Guarda el PDF que llega del teléfono y devuelve la ruta.
 
     🛡️ SE VALIDA LA CABECERA: un corte de red o un archivo que no es PDF se
     descarta en vez de dejar basura con extensión `.pdf` que después nadie
     puede abrir.
+
+    Si `destino` es `escaneos` (el de siempre) se rasteriza a JPEG y se pega;
+    si es una carpeta local (`facturas`, `gastos`) el PDF queda tal cual en
+    esa carpeta y NO se toca el portapapeles ni la ventana enfocada.
     """
-    ESCANEO_DIR.mkdir(parents=True, exist_ok=True)
-    destino = ESCANEO_DIR / f"escaneo-{datetime.now():%Y-%m-%d_%H%M%S}.pdf"
+    clave, carpeta, info = _destino(destino)
+    carpeta.mkdir(parents=True, exist_ok=True)
+    ruta = carpeta / f"escaneo-{datetime.now():%Y-%m-%d_%H%M%S}.pdf"
     # Dos escaneos en el mismo segundo no se pisan.
     contador = 1
-    while destino.exists():
-        destino = ESCANEO_DIR / f"escaneo-{datetime.now():%Y-%m-%d_%H%M%S}-{contador}.pdf"
+    while ruta.exists():
+        ruta = carpeta / f"escaneo-{datetime.now():%Y-%m-%d_%H%M%S}-{contador}.pdf"
         contador += 1
 
-    with destino.open("wb") as fh:
+    with ruta.open("wb") as fh:
         shutil.copyfileobj(flujo, fh)
 
-    if destino.stat().st_size < 64:
-        destino.unlink(missing_ok=True)
+    if ruta.stat().st_size < 64:
+        ruta.unlink(missing_ok=True)
         raise ValueError("archivo vacio o cortado")
-    with destino.open("rb") as fh:
+    with ruta.open("rb") as fh:
         cabecera = fh.read(8)
     # 🛡️ [2026-11-26] La APK parcheada manda un JPEG; las viejas, un PDF. Los
     # dos valen: un corte de red o basura se sigue descartando.
@@ -82,41 +145,45 @@ def guardar(flujo: BinaryIO, origen: str = "movil") -> Path:
         porque_pdf = True
     elif cabecera.startswith(b"\xff\xd8\xff"):
         porque_pdf = False
-        destino = destino.rename(destino.with_suffix(".jpg"))
+        ruta = ruta.rename(ruta.with_suffix(".jpg"))
     elif cabecera.startswith(b"\x89PNG"):
         porque_pdf = False
-        destino = destino.rename(destino.with_suffix(".png"))
+        ruta = ruta.rename(ruta.with_suffix(".png"))
     else:
-        destino.unlink(missing_ok=True)
+        ruta.unlink(missing_ok=True)
         raise ValueError("lo que llegó no es un PDF ni una imagen")
 
     # 🛡️ [2026-11-26] Se guarda en JPEG (ver el docstring del módulo): si llegó
-    # un PDF se rasteriza; si ya es una imagen, se queda como está.
-    if porque_pdf:
-        jpeg = _pdf_a_jpeg(destino)
+    # un PDF se rasteriza; si ya es una imagen, se queda como está. Solo para
+    # la carpeta de escaneos que se pega: en Facturas/Gastos el PDF va tal cual.
+    if porque_pdf and info["pegar"]:
+        jpeg = _pdf_a_jpeg(ruta)
         if jpeg is not None:
-            destino.unlink(missing_ok=True)
-            destino = jpeg
+            ruta.unlink(missing_ok=True)
+            ruta = jpeg
 
+    ESCANEO_DIR.mkdir(parents=True, exist_ok=True)
     with HISTORIAL.open("a", encoding="utf-8") as fh:
         fh.write(
             f"--- {datetime.now():%Y-%m-%d %H:%M:%S} --- [{origen}] "
-            f"{destino.name} ({destino.stat().st_size} B)\n"
+            f"{ruta.name} ({ruta.stat().st_size} B)\n"
         )
     ULTIMO.write_text(
         json.dumps(
             {
-                "archivo": str(destino),
-                "nombre": destino.name,
-                "bytes": destino.stat().st_size,
+                "archivo": str(ruta),
+                "nombre": ruta.name,
+                "bytes": ruta.stat().st_size,
                 "origen": origen,
+                "destino": clave,
+                "carpeta": str(carpeta),
                 "fecha": datetime.now().isoformat(timespec="seconds"),
             },
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
-    return destino
+    return ruta
 
 
 def _pdf_a_jpeg(pdf: Path, dpi: int = 150) -> Path | None:
@@ -200,10 +267,11 @@ def pegar_en_pc(espera: float = 0.25) -> bool:
         return False
 
 
-def notificar(ruta: Path, pegado: bool) -> None:
+def notificar(ruta: Path, pegado: bool, detalle: str | None = None) -> None:
     if not shutil.which("notify-send"):
         return
-    detalle = "pegado en la ventana activa" if pegado else "en el portapapeles"
+    if detalle is None:
+        detalle = "pegado en la ventana activa" if pegado else "en el portapapeles"
     subprocess.run(
         [
             "notify-send",
