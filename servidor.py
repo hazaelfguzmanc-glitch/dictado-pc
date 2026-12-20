@@ -197,7 +197,8 @@ async def transcribir(
     escribir: bool = Form(False),
     idioma: str = Form(IDIOMA),
     origen: str = Form("telefono"),
-    notificar: bool = Form(True),
+    # Aviso de escritorio apagado por defecto: el dictado del teléfono no suena en la PC.
+    notificar: bool = Form(False),
     principal: bool = Form(True),
 ) -> JSONResponse:
     """Transcribe y, si `escribir=true`, lo pega en la ventana enfocada."""
